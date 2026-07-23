@@ -107,12 +107,13 @@ pub fn restore_terminal_best_effort() -> bool {
     // these sequences are meaningless (though harmless) when we're already on
     // the main screen streaming logs.
     if tui_active {
-        // Disable mouse capture (multiple modes to cover all cases)
+        // Disable mouse capture (every mode crossterm's EnableMouseCapture sets)
         // CSI ? 1000 l - Disable normal mouse tracking
         // CSI ? 1002 l - Disable button event mouse tracking
         // CSI ? 1003 l - Disable any event mouse tracking
         // CSI ? 1006 l - Disable SGR extended mouse mode
-        let _ = stdout.write_all(b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");
+        // CSI ? 1015 l - Disable urxvt extended mouse mode
+        let _ = stdout.write_all(b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l");
 
         // Leave alternate screen (CSI ? 1049 l)
         let _ = stdout.write_all(b"\x1b[?1049l");

@@ -37,6 +37,8 @@ pub use turborepo_daemon::{
     DaemonClient, DaemonConnector, DaemonConnectorError, DaemonError, Paths as DaemonPaths,
 };
 pub use turborepo_query_api::QueryServer;
+// Re-exported for the binary crate's internal-command dispatch.
+pub use turborepo_ui::tui::terminal_watchdog;
 
 pub use crate::{child::spawn_child, cli::Args, panic_handler::panic_handler};
 

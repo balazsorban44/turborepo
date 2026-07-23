@@ -92,6 +92,12 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    // The TUI's terminal watchdog re-invokes this binary via `current_exe()`
+    // (never through the shim, so no `--skip-infer` handling is needed).
+    if let Some(stage) = terminal_watchdog_command(std::env::args_os()) {
+        process::exit(turborepo_lib::terminal_watchdog::run(stage));
+    }
+
     // Embedded sccache dispatch. These are hot per-rustc invocations from
     // Cargo tasks (plus sccache's own background-server respawn), so they
     // must bypass the normal CLI entirely. `main_from_args` never returns.
@@ -222,6 +228,32 @@ where
     Some(sccache_args)
 }
 
+/// Detect a `turbo __internal_terminal_watchdog [--detach]` invocation. The
+/// watchdog is always spawned with `current_exe()` directly, so the command
+/// is only ever at argv[1].
+fn terminal_watchdog_command<T>(
+    args: impl IntoIterator<Item = T>,
+) -> Option<turborepo_lib::terminal_watchdog::Stage>
+where
+    T: AsRef<OsStr>,
+{
+    use turborepo_lib::terminal_watchdog::{DETACH_FLAG, INTERNAL_COMMAND, Stage};
+
+    let mut args = args.into_iter().skip(1);
+    if args.next()?.as_ref() != OsStr::new(INTERNAL_COMMAND) {
+        return None;
+    }
+
+    if args
+        .next()
+        .is_some_and(|arg| arg.as_ref() == OsStr::new(DETACH_FLAG))
+    {
+        Some(Stage::Detach)
+    } else {
+        Some(Stage::Run)
+    }
+}
+
 fn internal_lsp_command<T>(args: impl IntoIterator<Item = T>) -> Option<InternalLspCommand>
 where
     T: AsRef<OsStr>,
@@ -317,6 +349,39 @@ mod tests {
             None
         );
         assert_eq!(embedded_sccache_args(args(&["turbo"]), false, true), None);
+    }
+
+    #[test]
+    fn detects_terminal_watchdog_run_stage() {
+        use turborepo_lib::terminal_watchdog::Stage;
+
+        assert_eq!(
+            super::terminal_watchdog_command(args(&["turbo", "__internal_terminal_watchdog"])),
+            Some(Stage::Run)
+        );
+    }
+
+    #[test]
+    fn detects_terminal_watchdog_detach_stage() {
+        use turborepo_lib::terminal_watchdog::Stage;
+
+        assert_eq!(
+            super::terminal_watchdog_command(args(&[
+                "turbo",
+                "__internal_terminal_watchdog",
+                "--detach"
+            ])),
+            Some(Stage::Detach)
+        );
+    }
+
+    #[test]
+    fn ignores_regular_commands_for_terminal_watchdog() {
+        assert_eq!(
+            super::terminal_watchdog_command(args(&["turbo", "run", "build"])),
+            None
+        );
+        assert_eq!(super::terminal_watchdog_command(args(&["turbo"])), None);
     }
 
     #[test]

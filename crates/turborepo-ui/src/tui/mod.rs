@@ -16,6 +16,7 @@ mod spinner;
 mod table;
 mod task;
 mod term_output;
+pub mod terminal_watchdog;
 
 pub use app::{run_app, spawn_run_app, terminal_big_enough};
 use clipboard::copy_to_clipboard;

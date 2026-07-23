@@ -34,6 +34,7 @@ use super::{
     input,
     preferences::PreferenceLoader,
     search::SearchResults,
+    terminal_watchdog::TerminalWatchdog,
 };
 use crate::{
     ColorConfig, TerminalSink,
@@ -1167,11 +1168,15 @@ pub async fn run_app(
     let mut display = DisplayState::Inactive;
     // Raw mode is enabled once on first activation and disabled once at the end.
     let mut raw_mode_enabled = false;
+    // Hard-kill safety net, armed when the render loop takes ownership of the
+    // terminal. Stood down after cleanup below.
+    let mut watchdog: Option<TerminalWatchdog> = None;
 
     let (result, callback) = match run_app_inner(
         &mut terminal,
         &mut display,
         &mut raw_mode_enabled,
+        &mut watchdog,
         &mut app,
         receiver,
         crossterm_rx,
@@ -1202,6 +1207,13 @@ pub async fn run_app(
     // leaving the user's terminal in the alternate screen or raw mode. This is
     // a flag-gated no-op when cleanup fully succeeded.
     super::panic_handler::restore_terminal_best_effort();
+
+    // In-process cleanup has now done all it can, so the watchdog's
+    // EOF-triggered restore has nothing to add. Stand it down so it exits
+    // instead of re-writing restore sequences when turbo terminates.
+    if let Some(watchdog) = watchdog {
+        watchdog.disarm();
+    }
 
     cleanup_result?;
     result
@@ -1283,6 +1295,7 @@ async fn run_app_inner(
     terminal: &mut Option<Terminal<CrosstermBackend<Stdout>>>,
     display: &mut DisplayState,
     raw_mode_enabled: &mut bool,
+    watchdog: &mut Option<TerminalWatchdog>,
     app: &mut App<Box<dyn io::Write + Send>>,
     mut receiver: AppReceiver,
     mut crossterm_rx: mpsc::Receiver<crossterm::event::Event>,
@@ -1300,7 +1313,7 @@ async fn run_app_inner(
         // first activation always enters the TUI (the default mode).
         if *display == DisplayState::Inactive && should_start_terminal(&event) {
             if !*raw_mode_enabled {
-                enable_input(color_config, terminal_sink)?;
+                *watchdog = enable_input(color_config, terminal_sink)?;
                 *raw_mode_enabled = true;
             }
             enter_alt_screen(terminal)?;
@@ -1526,8 +1539,20 @@ pub fn terminal_big_enough() -> Result<bool, Error> {
 /// time the render loop takes ownership of terminal input. Raw mode then stays
 /// on for the rest of the run (across TUI<->stream toggles) so the toggle
 /// hotkey is always catchable.
+///
+/// Returns the armed terminal watchdog: from this point on the terminal is in
+/// modified state, and only an external process can restore it if turbo dies
+/// without running any cleanup (SIGKILL, OOM, force-kill by a process
+/// manager). Arming is best-effort; `None` just means no hard-kill safety
+/// net.
 #[tracing::instrument(skip(terminal_sink))]
-fn enable_input(color_config: ColorConfig, terminal_sink: &TerminalSink) -> io::Result<()> {
+fn enable_input(
+    color_config: ColorConfig,
+    terminal_sink: &TerminalSink,
+) -> io::Result<Option<TerminalWatchdog>> {
+    // Arm before touching terminal state so a hard kill in between is
+    // covered; restoring modes that were never set is invisible.
+    let watchdog = TerminalWatchdog::arm();
     if color_config.should_strip_ansi {
         crossterm::style::force_color_output(false);
     }
@@ -1535,7 +1560,7 @@ fn enable_input(color_config: ColorConfig, terminal_sink: &TerminalSink) -> io::
     // Stream output must be `\r\n`-normalized while raw mode is on.
     terminal_sink.set_raw_terminal(true);
     super::panic_handler::set_raw_mode_enabled();
-    Ok(())
+    Ok(watchdog)
 }
 
 /// Enter the alternate screen, building the ratatui `Terminal` on first use and
