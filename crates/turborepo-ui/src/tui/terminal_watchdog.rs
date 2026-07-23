@@ -1,69 +1,42 @@
-//! A detached helper process that restores the terminal if turbo dies
-//! without running any cleanup.
+//! Restores the terminal if turbo dies without running any cleanup
+//! (SIGKILL, OOM, force-kill by a process manager) — nothing in-process can
+//! run then, and the terminal is left spewing mouse-escape garbage
+//! (vercel/turborepo#9304).
 //!
-//! The TUI enables raw mode, the alternate screen, and mouse capture. Normal
-//! exits restore these in `final_cleanup`, and panics restore them via
-//! `restore_terminal_best_effort` — but nothing in-process can run when turbo
-//! is killed with SIGKILL, OOM-killed, or force-killed by a parent process
-//! manager (node's `tree-kill` and friends). The terminal is then left with
-//! mouse reporting enabled and every mouse movement prints escape-sequence
-//! garbage into the shell (vercel/turborepo#9304).
-//!
-//! The watchdog covers exactly that gap: when the TUI takes ownership of the
-//! terminal it arms a small helper process that inherits the tty on stdout
-//! and holds the read end of a pipe on stdin. The helper is spawned in two
-//! stages (turbo spawns a `--detach` intermediate, which re-spawns the real
-//! watchdog in its own process group and exits) so the watchdog is
-//! reparented to init: kills that walk turbo's process tree or signal its
-//! process group cannot reach it. On clean shutdown turbo writes
-//! [`DISARM_BYTE`] and the watchdog exits silently; if the pipe instead
-//! reaches EOF — turbo died, cleanly or not — the watchdog writes
-//! [`RESTORE_SEQUENCE`] to the tty. Restoring after a clean exit is a no-op:
-//! the sequences are idempotent and invisible.
+//! When the TUI takes terminal ownership it arms a watchdog process holding
+//! the read end of a pipe: clean shutdown writes [`DISARM_BYTE`], while EOF
+//! means turbo died and the watchdog writes [`RESTORE_SEQUENCE`] to the tty
+//! (harmless if cleanup already ran). A two-stage spawn reparents it out of
+//! turbo's process tree, in its own process group, so process-tree walks and
+//! group signals cannot kill it together with turbo.
 
 use std::io::{Read, Write};
 
-/// Hidden argv[1] command routing a `turbo` invocation to the watchdog
-/// entrypoint instead of the CLI. Spawned with `current_exe()`, never through
-/// the shim.
+/// Hidden argv[1] routing this binary to the watchdog entrypoint.
 pub const INTERNAL_COMMAND: &str = "__internal_terminal_watchdog";
 
-/// argv[2] flag marking the short-lived first stage of the two-stage spawn.
+/// argv[2] flag selecting the short-lived detach stage.
 pub const DETACH_FLAG: &str = "--detach";
 
-/// Byte written by turbo on clean shutdown to tell the watchdog its services
-/// are not needed. Any other byte is ignored.
+/// Written by turbo on clean shutdown; any other byte is ignored.
 pub const DISARM_BYTE: u8 = 0x01;
 
-/// Escape sequences restoring the terminal out of every mode the TUI enables:
-/// all mouse-capture modes set by crossterm's `EnableMouseCapture` (1000,
-/// 1002, 1003, 1006, 1015), the alternate screen (1049), cursor visibility,
-/// and text attributes. Mirrors `restore_terminal_best_effort`, which is the
-/// in-process equivalent for panics.
-///
-/// Raw mode is intentionally not addressed: it is termios state the watchdog
-/// process has no saved copy of, and interactive shells reset termios when
-/// they print the next prompt. The visible breakage after a hard kill comes
-/// from the terminal-side modes below.
+/// Undoes every terminal mode the TUI sets: the mouse-capture modes of
+/// crossterm's `EnableMouseCapture` (1000/1002/1003/1006/1015), the alternate
+/// screen, cursor visibility, and text attributes. Raw mode is termios state
+/// this process has no saved copy of; shells reset it at the next prompt.
 pub const RESTORE_SEQUENCE: &[u8] =
     b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?1049l\x1b[?25h\x1b[0m";
 
-/// What the watchdog loop ended up doing.
 #[derive(Debug, PartialEq, Eq)]
 enum WatchOutcome {
-    /// Turbo cleaned up and disarmed the watchdog; nothing was written.
     Disarmed,
-    /// The pipe reached EOF; the restore sequence was written.
     Restored,
-    /// The pipe reached EOF but the output is not a terminal; nothing was
-    /// written.
     SkippedNotTty,
 }
 
-/// Core watchdog loop: block on `input` until either [`DISARM_BYTE`] arrives
-/// (clean shutdown) or EOF (turbo died with the terminal possibly still in
-/// TUI modes). Best-effort by design — write/flush errors are ignored, like
-/// `restore_terminal_best_effort`.
+/// Blocks until [`DISARM_BYTE`] (clean shutdown) or EOF (turbo died); on EOF
+/// writes [`RESTORE_SEQUENCE`]. Best-effort: write errors are ignored.
 fn watch(mut input: impl Read, mut output: impl Write, output_is_tty: bool) -> WatchOutcome {
     let mut buf = [0u8; 64];
     loop {
@@ -75,9 +48,7 @@ fn watch(mut input: impl Read, mut output: impl Write, output_is_tty: bool) -> W
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            // Treat unexpected read errors like EOF: restoring is harmless,
-            // while failing to restore is the bug this process exists to
-            // prevent.
+            // Restore on unexpected read errors; failing to restore is the bug.
             Err(_) => break,
         }
     }
@@ -89,19 +60,16 @@ fn watch(mut input: impl Read, mut output: impl Write, output_is_tty: bool) -> W
     WatchOutcome::Restored
 }
 
-/// Which stage of the two-stage watchdog spawn this helper invocation is.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Stage {
-    /// First stage: re-spawn the real watchdog detached and exit immediately,
-    /// orphaning it so it is reparented to init and escapes both
-    /// process-tree walks and process-group signals aimed at turbo.
+    /// Re-spawn the watchdog detached, then exit, orphaning it out of
+    /// turbo's process tree.
     Detach,
-    /// Second stage: the long-lived watchdog itself.
+    /// The long-lived watchdog itself.
     Run,
 }
 
-/// Entrypoint for `turbo __internal_terminal_watchdog` invocations. Returns
-/// the process exit code.
+/// Entrypoint for [`INTERNAL_COMMAND`] invocations; returns the exit code.
 #[cfg(unix)]
 pub fn run(stage: Stage) -> i32 {
     match stage {
@@ -122,11 +90,9 @@ pub fn run(_stage: Stage) -> i32 {
     0
 }
 
-/// Re-spawn the watchdog proper and exit. The watchdog inherits stdin (the
-/// pipe from turbo) and stdout (the tty), and gets its own process group so
-/// signals aimed at turbo's group cannot take it down together with turbo.
-/// Exiting without waiting is the point: the orphaned watchdog is reparented
-/// to init, out of turbo's process tree.
+/// Re-spawn the watchdog and exit without waiting: the orphan is reparented
+/// out of turbo's process tree, and its own process group keeps group
+/// signals aimed at turbo from reaching it.
 #[cfg(unix)]
 fn detach() -> i32 {
     use std::os::unix::process::CommandExt;
@@ -147,12 +113,8 @@ fn detach() -> i32 {
     }
 }
 
-/// Arming handle held by the TUI for the lifetime of the run: keeps the write
-/// end of the watchdog's pipe open. Dropping it without [`disarm`] closes the
-/// pipe, which the watchdog treats as turbo dying — it then restores the
-/// terminal, which is harmless if cleanup already ran.
-///
-/// [`disarm`]: TerminalWatchdog::disarm
+/// Holds the pipe write end. Dropping without [`disarm`](Self::disarm) reads
+/// as turbo dying: the watchdog restores, which is harmless after cleanup.
 #[cfg(unix)]
 pub struct TerminalWatchdog {
     pipe: std::process::ChildStdin,
@@ -160,9 +122,7 @@ pub struct TerminalWatchdog {
 
 #[cfg(unix)]
 impl TerminalWatchdog {
-    /// Spawn the detached watchdog helper. Best-effort: returns `None` when
-    /// any step fails — the TUI works without a watchdog, it just loses the
-    /// hard-kill safety net.
+    /// Best-effort: `None` just means no hard-kill safety net.
     pub fn arm() -> Option<Self> {
         let exe = std::env::current_exe().ok()?;
         let mut intermediate = std::process::Command::new(exe)
@@ -174,26 +134,22 @@ impl TerminalWatchdog {
             .spawn()
             .ok()?;
         let mut pipe = intermediate.stdin.take()?;
-        // Reap the short-lived intermediate off the render thread; it exits
-        // as soon as it has re-spawned the watchdog.
+        // Reap the intermediate (exits immediately) off the render thread.
         let reaper = std::thread::Builder::new()
             .name("turbo-watchdog-reaper".into())
             .spawn(move || {
                 let _ = intermediate.wait();
             });
         if reaper.is_err() {
-            // Without a reaper the intermediate would linger as a zombie.
-            // Stand the watchdog down instead of leaking; a plain drop of
-            // `pipe` would read as turbo dying and trigger a restore right
-            // as the TUI starts up.
+            // Disarm rather than leak a zombie; a plain drop of `pipe` would
+            // trigger a restore mid-startup.
             let _ = pipe.write_all(&[DISARM_BYTE]);
             return None;
         }
         Some(Self { pipe })
     }
 
-    /// Stand the watchdog down after normal cleanup has restored the
-    /// terminal.
+    /// Stand the watchdog down after cleanup has restored the terminal.
     pub fn disarm(mut self) {
         let _ = self.pipe.write_all(&[DISARM_BYTE]);
         let _ = self.pipe.flush();
@@ -205,8 +161,7 @@ pub struct TerminalWatchdog {}
 
 #[cfg(not(unix))]
 impl TerminalWatchdog {
-    /// The watchdog is Unix-only; on other platforms the TUI runs without a
-    /// hard-kill safety net, as before.
+    /// Unix-only; other platforms have no hard-kill safety net.
     pub fn arm() -> Option<Self> {
         None
     }
@@ -253,8 +208,6 @@ mod tests {
 
     #[test]
     fn unknown_bytes_are_ignored_until_eof() {
-        // Only DISARM_BYTE disarms; anything else is noise and the watchdog
-        // keeps waiting, restoring on the eventual EOF.
         let input: &[u8] = &[0x00, 0x42, 0xff];
         let mut output = Vec::new();
 
@@ -277,9 +230,6 @@ mod tests {
 
     #[test]
     fn restore_sequence_disables_all_modes_the_tui_enables() {
-        // crossterm's EnableMouseCapture sets 1000h/1002h/1003h/1006h/1015h;
-        // the TUI additionally enters the alternate screen (1049h) and hides
-        // the cursor (25l). Every one of those must be reverted.
         for disable in [
             "\x1b[?1000l",
             "\x1b[?1002l",

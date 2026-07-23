@@ -1168,8 +1168,6 @@ pub async fn run_app(
     let mut display = DisplayState::Inactive;
     // Raw mode is enabled once on first activation and disabled once at the end.
     let mut raw_mode_enabled = false;
-    // Hard-kill safety net, armed when the render loop takes ownership of the
-    // terminal. Stood down after cleanup below.
     let mut watchdog: Option<TerminalWatchdog> = None;
 
     let (result, callback) = match run_app_inner(
@@ -1208,9 +1206,7 @@ pub async fn run_app(
     // a flag-gated no-op when cleanup fully succeeded.
     super::panic_handler::restore_terminal_best_effort();
 
-    // In-process cleanup has now done all it can, so the watchdog's
-    // EOF-triggered restore has nothing to add. Stand it down so it exits
-    // instead of re-writing restore sequences when turbo terminates.
+    // Cleanup is done; stand the watchdog down so exit doesn't re-restore.
     if let Some(watchdog) = watchdog {
         watchdog.disarm();
     }
@@ -1540,18 +1536,15 @@ pub fn terminal_big_enough() -> Result<bool, Error> {
 /// on for the rest of the run (across TUI<->stream toggles) so the toggle
 /// hotkey is always catchable.
 ///
-/// Returns the armed terminal watchdog: from this point on the terminal is in
-/// modified state, and only an external process can restore it if turbo dies
-/// without running any cleanup (SIGKILL, OOM, force-kill by a process
-/// manager). Arming is best-effort; `None` just means no hard-kill safety
-/// net.
+/// Returns the armed hard-kill watchdog (best-effort; `None` = no safety
+/// net).
 #[tracing::instrument(skip(terminal_sink))]
 fn enable_input(
     color_config: ColorConfig,
     terminal_sink: &TerminalSink,
 ) -> io::Result<Option<TerminalWatchdog>> {
-    // Arm before touching terminal state so a hard kill in between is
-    // covered; restoring modes that were never set is invisible.
+    // Armed before any terminal-state change; restoring unset modes is
+    // invisible.
     let watchdog = TerminalWatchdog::arm();
     if color_config.should_strip_ansi {
         crossterm::style::force_color_output(false);

@@ -92,8 +92,6 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    // The TUI's terminal watchdog re-invokes this binary via `current_exe()`
-    // (never through the shim, so no `--skip-infer` handling is needed).
     if let Some(stage) = terminal_watchdog_command(std::env::args_os()) {
         process::exit(turborepo_lib::terminal_watchdog::run(stage));
     }
@@ -228,9 +226,8 @@ where
     Some(sccache_args)
 }
 
-/// Detect a `turbo __internal_terminal_watchdog [--detach]` invocation. The
-/// watchdog is always spawned with `current_exe()` directly, so the command
-/// is only ever at argv[1].
+/// Detects `turbo __internal_terminal_watchdog [--detach]`. Always spawned
+/// via `current_exe()`, never through the shim, so no `--skip-infer` variant.
 fn terminal_watchdog_command<T>(
     args: impl IntoIterator<Item = T>,
 ) -> Option<turborepo_lib::terminal_watchdog::Stage>
